@@ -1,0 +1,250 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <title>远程温湿度监控</title>
+  <!-- 引入 MQTT.js 用于连接巴法云实时推送 -->
+  <script src="https://cdn.jsdelivr.net/npm/mqtt@4.3.7/dist/mqtt.min.js"></script>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
+      background: linear-gradient(135deg, #0f172a 0%, #1e293b 100%);
+      color: #f8fafc;
+      min-height: 100vh;
+      padding: 20px 16px;
+      display: flex;
+      justify-content: center;
+    }
+    .app { width: 100%; max-width: 440px; }
+    .header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 20px;
+    }
+    .title { font-size: 20px; font-weight: 700; }
+    .badge {
+      font-size: 12px;
+      padding: 5px 10px;
+      border-radius: 999px;
+      background: rgba(250, 204, 21, 0.18);
+      color: #fde047;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .badge.ok { background: rgba(34, 197, 94, 0.18); color: #4ade80; }
+    .badge.err { background: rgba(239, 68, 68, 0.2); color: #f87171; }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: currentColor; }
+    .grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 14px;
+      margin-bottom: 14px;
+    }
+    .card {
+      background: rgba(255, 255, 255, 0.06);
+      border: 1px solid rgba(255, 255, 255, 0.1);
+      border-radius: 18px;
+      padding: 18px;
+      backdrop-filter: blur(10px);
+    }
+    .label { font-size: 13px; color: #94a3b8; margin-bottom: 10px; }
+    .value { font-size: 40px; font-weight: 700; line-height: 1; }
+    .unit { font-size: 16px; color: #94a3b8; margin-left: 4px; font-weight: 500; }
+    .temp-color { color: #fb923c; }
+    .humi-color { color: #38bdf8; }
+    .bar-bg {
+      height: 6px; background: rgba(255,255,255,0.1);
+      border-radius: 999px; margin-top: 14px; overflow: hidden;
+    }
+    .bar-fill { height: 100%; border-radius: 999px; transition: width 0.5s ease; }
+    .bar-temp { background: linear-gradient(90deg, #facc15, #f97316, #ef4444); }
+    .bar-humi { background: linear-gradient(90deg, #38bdf8, #3b82f6); }
+    .status-card {
+      display: flex; justify-content: space-between; align-items: center;
+      margin-bottom: 14px;
+    }
+    .comfort { font-size: 16px; font-weight: 600; margin-top: 4px; }
+    .pill {
+      font-size: 12px; color: #94a3b8;
+      background: rgba(255,255,255,0.08);
+      padding: 6px 10px; border-radius: 10px;
+    }
+    .chart-title {
+      display: flex; justify-content: space-between;
+      font-size: 13px; color: #94a3b8; margin-bottom: 10px;
+    }
+    .legend span { margin-left: 10px; }
+    svg { width: 100%; height: 150px; display: block; }
+    .footer { text-align: center; font-size: 12px; color: #64748b; margin-top: 14px; }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <div class="header">
+      <div class="title">ESP32 远程环境监控</div>
+      <div id="badge" class="badge"><span class="dot"></span><span id="statusText">连接云端...</span></div>
+    </div>
+
+    <div class="grid">
+      <div class="card">
+        <div class="label">当前温度</div>
+        <div class="value temp-color"><span id="temp">--</span><span class="unit">°C</span></div>
+        <div class="bar-bg"><div id="tempBar" class="bar-fill bar-temp" style="width:0%"></div></div>
+      </div>
+      <div class="card">
+        <div class="label">当前湿度</div>
+        <div class="value humi-color"><span id="humi">--</span><span class="unit">%</span></div>
+        <div class="bar-bg"><div id="humiBar" class="bar-fill bar-humi" style="width:0%"></div></div>
+      </div>
+    </div>
+
+    <div class="card status-card">
+      <div>
+        <div class="label" style="margin-bottom:2px;">环境体感</div>
+        <div id="comfort" class="comfort">等待设备上报...</div>
+      </div>
+      <div class="pill">云端实时同步</div>
+    </div>
+
+    <div class="card">
+      <div class="chart-title">
+        <span>最近 20 次变化趋势</span>
+        <span class="legend">
+          <span style="color:#fb923c;">● 温度</span>
+          <span style="color:#38bdf8;">● 湿度</span>
+        </span>
+      </div>
+      <svg id="chart" viewBox="0 0 360 150"></svg>
+    </div>
+
+    <div class="footer" id="updateTime">上次更新：--</div>
+  </div>
+
+  <script>
+    // ================= 只需修改这两行 =================
+    const UID   = "d7f209f2c89c4884abe69f1d107c9d2b";   // 和 ESP32 代码一致
+    const TOPIC = "dht004";             // 和 ESP32 代码一致
+    // ================================================
+
+    const maxPoints = 20;
+    const tempHist = [];
+    const humiHist = [];
+
+    function getComfort(t, h) {
+      if (t >= 18 && t <= 26 && h >= 40 && h <= 65) return "😊 舒适宜人";
+      if (t > 28) return "🥵 偏热";
+      if (t < 16) return "🥶 偏冷";
+      if (h > 70) return "💧 偏潮湿";
+      if (h < 35) return "🌵 偏干燥";
+      return "🙂 较为适宜";
+    }
+
+    function drawChart() {
+      const svg = document.getElementById('chart');
+      const w = 360, h = 150, pad = 16;
+      let html = '';
+      for (let i = 0; i <= 3; i++) {
+        const y = pad + ((h - pad * 2) / 3) * i;
+        html += `<line x1="${pad}" y1="${y}" x2="${w - pad}" y2="${y}" stroke="rgba(255,255,255,0.08)" stroke-width="1"/>`;
+      }
+      const buildLine = (arr, color, minV, maxV) => {
+        if (arr.length === 0) return '';
+        const pts = arr.map((v, i) => {
+          const x = arr.length === 1 ? w / 2 : pad + (i / (arr.length - 1)) * (w - pad * 2);
+          const clamped = Math.max(minV, Math.min(maxV, v));
+          const y = h - pad - ((clamped - minV) / (maxV - minV)) * (h - pad * 2);
+          return `${x.toFixed(1)},${y.toFixed(1)}`;
+        });
+        let out = pts.length > 1
+          ? `<polyline fill="none" stroke="${color}" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" points="${pts.join(' ')}"/>`
+          : '';
+        const last = pts[pts.length - 1].split(',');
+        out += `<circle cx="${last[0]}" cy="${last[1]}" r="4" fill="${color}"/>`;
+        return out;
+      };
+      html += buildLine(tempHist, '#fb923c', 0, 50);
+      html += buildLine(humiHist, '#38bdf8', 0, 100);
+      svg.innerHTML = html;
+    }
+
+    function applyData(msg, timeStr) {
+      const parts = String(msg).trim().split(',');
+      if (parts.length < 2) return;
+      const t = parseInt(parts[0], 10);
+      const h = parseInt(parts[1], 10);
+      if (isNaN(t) || isNaN(h)) return;
+
+      document.getElementById('temp').textContent = t;
+      document.getElementById('humi').textContent = h;
+      document.getElementById('tempBar').style.width = Math.min(100, Math.max(0, t * 2)) + '%';
+      document.getElementById('humiBar').style.width = Math.min(100, Math.max(0, h)) + '%';
+      document.getElementById('comfort').textContent = getComfort(t, h);
+
+      tempHist.push(t);
+      humiHist.push(h);
+      if (tempHist.length > maxPoints) tempHist.shift();
+      if (humiHist.length > maxPoints) humiHist.shift();
+      drawChart();
+
+      document.getElementById('updateTime').textContent =
+        '上次更新：' + (timeStr || new Date().toLocaleTimeString());
+    }
+
+    // 1. 打开网页时先尝试拉取最近 20 条历史数据，立刻画出曲线
+    async function loadHistory() {
+      try {
+        const url = `https://apis.bemfa.com/va/getmsg?uid=${encodeURIComponent(UID)}&topic=${encodeURIComponent(TOPIC)}&type=1&num=${maxPoints}`;
+        const res = await fetch(url);
+        const json = await res.json();
+        if (json.code === 0 && Array.isArray(json.data)) {
+          json.data.reverse().forEach(item => applyData(item.msg, item.time));
+        }
+      } catch (e) {
+        // 即使拉历史失败，也不影响下面的实时推送
+      }
+    }
+
+    // 2. 连接巴法云 WSS，实时接收 ESP32 推送
+    function connectMQTT() {
+      const badge = document.getElementById('badge');
+      const statusText = document.getElementById('statusText');
+
+      const client = mqtt.connect('wss://bemfa.com:9504/wss', {
+        clientId: UID,
+        keepalive: 60,
+        clean: true,
+        reconnectPeriod: 3000
+      });
+
+      client.on('connect', () => {
+        badge.className = 'badge ok';
+        statusText.textContent = '云端已连接';
+        client.subscribe(TOPIC);
+      });
+
+      client.on('message', (topic, payload) => {
+        if (topic === TOPIC) {
+          applyData(payload.toString());
+        }
+      });
+
+      client.on('offline', () => {
+        badge.className = 'badge err';
+        statusText.textContent = '已断开，重连中';
+      });
+
+      client.on('error', () => {
+        badge.className = 'badge err';
+        statusText.textContent = '连接异常';
+      });
+    }
+
+    loadHistory();
+    connectMQTT();
+  </script>
+</body>
+</html>
